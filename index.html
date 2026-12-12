@@ -30,6 +30,8 @@ header button{background:none;border:0;color:var(--fg);font:inherit;cursor:point
 .center p{color:var(--mute)}
 .btn{display:inline-block;background:var(--fg);color:#0d0d0f;border:0;border-radius:999px;padding:14px 28px;font:600 16px inherit;font-family:inherit;cursor:pointer;transition:transform .2s var(--ease)}
 .btn:active{transform:scale(.96)}
+input.t{width:100%;max-width:300px;background:#17171a;border:1.5px solid #2a2a30;border-radius:14px;color:var(--fg);font:inherit;padding:14px 16px;outline:0}
+input.t:focus{border-color:var(--mute)}
 .btn.ghost{background:none;color:var(--mute);font-weight:500}
 #drop{position:fixed;inset:0;background:#0d0d0fe6;display:none;align-items:center;justify-content:center;font-size:22px;z-index:9;border:2px dashed var(--mute);margin:12px;border-radius:24px}
 body.drag #drop{display:flex}
@@ -46,17 +48,40 @@ body.drag #drop{display:flex}
 <div id="drop">Bilder hier ablegen</div>
 <input type="file" id="file" accept="image/*" multiple hidden>
 
-<script>
+<script type="module">
+import{createClient}from"https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm";
+/* Hier die Werte aus Supabase eintragen (Project Settings → API) */
+const SUPABASE_URL="DEINE_PROJEKT_URL",SUPABASE_KEY="DEIN_ANON_KEY",B="bilder";
+const sb=createClient(SUPABASE_URL,SUPABASE_KEY);
 const $=id=>document.getElementById(id);
 const stage=$('stage'),fileIn=$('file');
-let items=[],i=0,good=[],busy=false;
+let items=[],queue=[],busy=false;
+const store=()=>sb.storage.from(B);
+const urlOf=it=>it.u||(it.u=store().createSignedUrl(it.path,86400).then(r=>r.data?.signedUrl));
+const good=()=>items.filter(x=>x.status==='gut');
+
+async function load(){
+  const{data,error}=await sb.from('bilder').select('*').order('created');
+  if(error){stage.innerHTML='<div class="center"><p>Fehler: '+error.message+'</p></div>';return}
+  items=data;queue=items.filter(x=>x.status==='neu');render();
+}
 
 /* ---------- Upload ---------- */
-const add=list=>{
+const add=async list=>{
   const f=[...list].filter(x=>x.type.startsWith('image/'));
   if(!f.length)return;
-  items.push(...f.map(file=>({file,url:URL.createObjectURL(file)})));
-  render();
+  const idle=!queue.length;let n=0;
+  for(const file of f){
+    $('count').textContent=`Lade hoch ${++n} / ${f.length} …`;
+    const ext=(file.name.match(/\.[a-z0-9]+$/i)||[''])[0].toLowerCase(),path=crypto.randomUUID()+ext;
+    const up=await store().upload(path,file,{contentType:file.type});
+    if(up.error){alert(up.error.message);break}
+    const{data,error}=await sb.from('bilder').insert({path,name:file.name}).select().single();
+    if(error){alert(error.message);break}
+    items.push(data);queue.push(data);
+    if(n===1&&idle)render();
+  }
+  idle?render():counter();
 };
 fileIn.onchange=()=>{add(fileIn.files);fileIn.value=''};
 $('more').onclick=()=>fileIn.click();
@@ -70,26 +95,48 @@ addEventListener('drop',e=>{e.preventDefault();dc=0;document.body.classList.remo
 function mk(it,cls){
   const c=document.createElement('div');c.className='card '+(cls||'');
   c.innerHTML='<img alt=""><span class="tag g">GUT</span><span class="tag b">SCHLECHT</span>';
-  c.firstChild.src=it.url;return c;
+  urlOf(it).then(u=>c.firstChild.src=u);return c;
+}
+function counter(){
+  const t=items.length;$('count').textContent=t?`${Math.min(t-queue.length+1,t)} / ${t}`:'';
+}
+function login(){
+  stage.innerHTML='<form class="center" id="lf"><h1>Anmelden</h1><input class="t" id="em" type="email" placeholder="E-Mail" autocomplete="username" required><input class="t" id="pw" type="password" placeholder="Passwort" autocomplete="current-password" required><button class="btn">Weiter</button><p id="err"></p></form>';
+  $('lf').onsubmit=async e=>{
+    e.preventDefault();
+    const{error}=await sb.auth.signInWithPassword({email:$('em').value,password:$('pw').value});
+    if(error)$('err').textContent='Login fehlgeschlagen';
+  };
 }
 function render(){
   stage.innerHTML='';
-  const total=items.length,left=total-i;
-  $('count').textContent=total?`${Math.min(i+1,total)} / ${total}`:'';
-  $('more').hidden=!total;
+  const total=items.length,left=queue.length;
+  counter();
+  $('more').hidden=false;
   $('actions').hidden=left<=0;
+  queue.slice(0,3).forEach(urlOf);
   if(!total){
     stage.innerHTML='<div class="center"><h1>Bilder sortieren</h1><p>Wische nach rechts für gut,<br>nach links für schlecht.</p><button class="btn" id="pick">Bilder auswählen</button></div>';
     $('pick').onclick=()=>fileIn.click();return;
   }
   if(left<=0){
-    stage.innerHTML=`<div class="center"><h1>${good.length} von ${total} gut</h1><p>${good.length?'Alle guten Bilder als ZIP laden.':'Keine guten Bilder.'}</p>${good.length?'<button class="btn" id="dl">ZIP herunterladen</button>':''}<button class="btn ghost" id="reset">Neu starten</button></div>`;
+    const g=good().length;
+    stage.innerHTML=`<div class="center"><h1>${g} von ${total} gut</h1><p>${g?'Alle guten Bilder als ZIP laden.':'Keine guten Bilder.'}</p>${g?'<button class="btn" id="dl">ZIP herunterladen</button>':''}<button class="btn ghost" id="reset">Alles löschen</button></div>`;
     $('dl')&&($('dl').onclick=zipDownload);
-    $('reset').onclick=()=>{items.forEach(x=>URL.revokeObjectURL(x.url));items=[];good=[];i=0;render()};
+    $('reset').onclick=wipe;
     return;
   }
-  if(left>1)stage.append(mk(items[i+1],'next'));
-  const top=mk(items[i]);stage.append(top);drag(top);
+  if(left>1)stage.append(mk(queue[1],'next'));
+  const top=mk(queue[0]);stage.append(top);drag(top);
+}
+async function wipe(){
+  if(!confirm('Alle Bilder endgültig löschen?'))return;
+  for(let k=0;k<items.length;k+=100){
+    const part=items.slice(k,k+100);
+    await store().remove(part.map(x=>x.path));
+    await sb.from('bilder').delete().in('id',part.map(x=>x.id));
+  }
+  items=[];queue=[];render();
 }
 
 /* ---------- Swipe ---------- */
@@ -114,15 +161,16 @@ function drag(c){
   c.onpointerup=end;c.onpointercancel=end;
 }
 function decide(ok){
-  if(busy||i>=items.length)return;busy=true;
+  if(busy||!queue.length)return;busy=true;
   const c=stage.querySelector('.card:not(.next)');
   const x=(ok?1:-1)*(innerWidth+300);
   c.style.transition='transform .45s cubic-bezier(.5,0,.75,0),opacity .45s';
   c.style.transform=`translateX(${x}px) rotate(${x/18}deg)`;c.style.opacity='0';
   c.querySelector(ok?'.tag.g':'.tag.b').style.opacity=1;
   stage.querySelector('.next')?.classList.add('up');
-  if(ok)good.push(items[i]);
-  setTimeout(()=>{i++;busy=false;render()},380);
+  const it=queue.shift();it.status=ok?'gut':'schlecht';
+  sb.from('bilder').update({status:it.status}).eq('id',it.id).then(()=>{});
+  setTimeout(()=>{busy=false;render()},380);
 }
 $('yes').onclick=()=>decide(true);
 $('no').onclick=()=>decide(false);
@@ -135,11 +183,11 @@ async function zipDownload(){
   const btn=$('dl');btn.textContent='Wird erstellt …';btn.disabled=true;
   const enc=new TextEncoder(),parts=[],cen=[],used=new Set();let off=0;
   const d=new Date(),time=d.getHours()<<11|d.getMinutes()<<5|d.getSeconds()>>1,date=(d.getFullYear()-1980)<<9|(d.getMonth()+1)<<5|d.getDate();
-  for(const it of good){
-    let name=it.file.name,n=1;
-    while(used.has(name)){const p=it.file.name.lastIndexOf('.');name=p>0?`${it.file.name.slice(0,p)}_${n++}${it.file.name.slice(p)}`:`${it.file.name}_${n++}`}
+  for(const it of good()){
+    let name=it.name,n=1;
+    while(used.has(name)){const p=it.name.lastIndexOf('.');name=p>0?`${it.name.slice(0,p)}_${n++}${it.name.slice(p)}`:`${it.name}_${n++}`}
     used.add(name);
-    const data=new Uint8Array(await it.file.arrayBuffer()),nm=enc.encode(name),cs=crc(data);
+    const data=new Uint8Array(await(await store().download(it.path)).data.arrayBuffer()),nm=enc.encode(name),cs=crc(data);
     const h=new DataView(new ArrayBuffer(30));
     h.setUint32(0,0x04034b50,true);h.setUint16(4,20,true);h.setUint16(6,0x0800,true);h.setUint16(10,time,true);h.setUint16(12,date,true);
     h.setUint32(14,cs,true);h.setUint32(18,data.length,true);h.setUint32(22,data.length,true);h.setUint16(26,nm.length,true);
@@ -150,14 +198,17 @@ async function zipDownload(){
     cen.push(c.buffer,nm);off+=30+nm.length+data.length;
   }
   const cl=cen.reduce((a,b)=>a+b.byteLength,0),e=new DataView(new ArrayBuffer(22));
-  e.setUint32(0,0x06054b50,true);e.setUint16(8,good.length,true);e.setUint16(10,good.length,true);e.setUint32(12,cl,true);e.setUint32(16,off,true);
+  e.setUint32(0,0x06054b50,true);e.setUint16(8,good().length,true);e.setUint16(10,good().length,true);e.setUint32(12,cl,true);e.setUint32(16,off,true);
   const url=URL.createObjectURL(new Blob([...parts,...cen,e.buffer],{type:'application/zip'}));
   const a=document.createElement('a');a.href=url;a.download='gute-bilder.zip';document.body.append(a);a.click();a.remove();
   setTimeout(()=>URL.revokeObjectURL(url),60000);
   btn.textContent='ZIP herunterladen';btn.disabled=false;
 }
 
-render();
+sb.auth.onAuthStateChange((ev,ses)=>{
+  if(ses&&(ev==='INITIAL_SESSION'||ev==='SIGNED_IN')){if(!items.length)load()}
+  else if(!ses){items=[];queue=[];$('more').hidden=true;$('actions').hidden=true;$('count').textContent='';login()}
+});
 </script>
 </body>
 </html>
